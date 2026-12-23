@@ -1,9 +1,10 @@
 //! Módulo de banco de dados SQLite para o ImageSorter.
-//! Mantém compatibilidade total com o esquema `images.db` da versão Python,
-//! incluindo migrações incrementais seguras.
+//! Mantém compatibilidade total com `images.db` legado, adiciona modo WAL,
+//! metadados EXIF, dHash, embeddings faciais persistidos (`known_people.embedding`
+//! e `face_detections`) e busca textual completa via FTS5.
 
 use anyhow::{Context, Result};
-use log::{debug, info};
+use log::{debug, info, warn};
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -23,8 +24,13 @@ pub struct ImageRecord {
     pub model_used: Option<String>,
     pub error_message: Option<String>,
     pub image_hash: Option<String>,
+    pub dhash: Option<String>,
     pub is_duplicate: i64,
     pub image_type: String,
+    pub width: Option<i64>,
+    pub height: Option<i64>,
+    pub taken_at: Option<String>,
+    pub camera_model: Option<String>,
     pub created_at: Option<String>,
     pub processed_at: Option<String>,
 }
@@ -44,21 +50,38 @@ pub struct KnownPerson {
     pub first_seen_image_id: Option<i64>,
     pub face_crop_path: Option<String>,
     pub face_bbox: Option<String>,
+    #[serde(skip_serializing)]
+    pub embedding: Option<Vec<u8>>,
     pub created_at: Option<String>,
     pub first_seen_file_path: Option<String>,
     pub first_seen_file_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FaceDetectionRecord {
+    pub id: i64,
+    pub image_id: i64,
+    pub person_label: Option<String>,
+    pub bbox_json: Option<String>,
+    pub score: Option<f64>,
+    #[serde(skip_serializing)]
+    pub embedding: Option<Vec<u8>>,
+    pub crop_path: Option<String>,
+    pub created_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PeopleSummary {
     pub person: KnownPerson,
     pub photo_count: usize,
+    pub embedding_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DuplicateGroup {
     pub hash: String,
     pub count: usize,
+    pub recommended_keeper_id: Option<i64>,
     pub images: Vec<ImageRecord>,
 }
 
@@ -68,8 +91,12 @@ pub struct DatabaseStats {
     pub processed: i64,
     pub pending: i64,
     pub errors: i64,
+    pub skipped: i64,
     pub known_people: i64,
+    pub persisted_embeddings: i64,
+    pub face_detections: i64,
     pub hashed_images: i64,
+    pub dhashed_images: i64,
     pub duplicate_groups: i64,
     pub duplicate_images_total: i64,
     pub photos_count: i64,
@@ -112,14 +139,19 @@ fn row_to_image(row: &Row<'_>) -> rusqlite::Result<ImageRecord> {
         model_used: row.get("model_used")?,
         error_message: row.get("error_message")?,
         image_hash: row.get("image_hash")?,
+        dhash: row.get("dhash")?,
         is_duplicate: is_duplicate.unwrap_or(0),
         image_type: image_type.unwrap_or_else(|| "unclassified".to_string()),
+        width: row.get("width")?,
+        height: row.get("height")?,
+        taken_at: row.get("taken_at")?,
+        camera_model: row.get("camera_model")?,
         created_at: row.get("created_at")?,
         processed_at: row.get("processed_at")?,
     })
 }
 
-/// Abre uma conexão SQLite (criando diretórios pai caso necessário).
+/// Abre uma conexão SQLite (ativando WAL, foreign keys e busy timeout).
 pub fn get_connection(db_path: &str) -> Result<Connection> {
     if db_path != ":memory:" {
         if let Some(parent) = Path::new(db_path).parent() {
@@ -132,7 +164,11 @@ pub fn get_connection(db_path: &str) -> Result<Connection> {
     }
     let conn = Connection::open(db_path)
         .with_context(|| format!("Falha ao abrir banco SQLite em '{db_path}'"))?;
-    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    conn.busy_timeout(std::time::Duration::from_secs(10))?;
+    let _ = conn.execute_batch("PRAGMA foreign_keys = ON;");
+    if db_path != ":memory:" {
+        let _ = conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;");
+    }
     Ok(conn)
 }
 
@@ -144,6 +180,61 @@ fn table_columns(conn: &Connection, table: &str) -> Result<HashSet<String>> {
         cols.insert(r?);
     }
     Ok(cols)
+}
+
+fn ensure_column(conn: &Connection, cols: &HashSet<String>, table: &str, name: &str, decl: &str) -> Result<()> {
+    if !cols.contains(name) {
+        conn.execute(&format!("ALTER TABLE {table} ADD COLUMN {name} {decl};"), [])?;
+        info!("Coluna '{name}' adicionada à tabela '{table}' com sucesso.");
+    }
+    Ok(())
+}
+
+fn init_fts5(conn: &Connection) {
+    let fts_existed: bool = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='images_fts'",
+            [],
+            |_| Ok(true),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .unwrap_or(false);
+
+    let ddl = "
+        CREATE VIRTUAL TABLE IF NOT EXISTS images_fts USING fts5(
+            file_name,
+            description,
+            people_present,
+            camera_model,
+            content='images',
+            content_rowid='id'
+        );
+        CREATE TRIGGER IF NOT EXISTS images_ai AFTER INSERT ON images BEGIN
+            INSERT INTO images_fts(rowid, file_name, description, people_present, camera_model)
+            VALUES (new.id, COALESCE(new.file_name,''), COALESCE(new.description,''), COALESCE(new.people_present,''), COALESCE(new.camera_model,''));
+        END;
+        CREATE TRIGGER IF NOT EXISTS images_ad AFTER DELETE ON images BEGIN
+            INSERT INTO images_fts(images_fts, rowid, file_name, description, people_present, camera_model)
+            VALUES ('delete', old.id, COALESCE(old.file_name,''), COALESCE(old.description,''), COALESCE(old.people_present,''), COALESCE(old.camera_model,''));
+        END;
+        CREATE TRIGGER IF NOT EXISTS images_au AFTER UPDATE ON images BEGIN
+            INSERT INTO images_fts(images_fts, rowid, file_name, description, people_present, camera_model)
+            VALUES ('delete', old.id, COALESCE(old.file_name,''), COALESCE(old.description,''), COALESCE(old.people_present,''), COALESCE(old.camera_model,''));
+            INSERT INTO images_fts(rowid, file_name, description, people_present, camera_model)
+            VALUES (new.id, COALESCE(new.file_name,''), COALESCE(new.description,''), COALESCE(new.people_present,''), COALESCE(new.camera_model,''));
+        END;
+    ";
+
+    if let Err(e) = conn.execute_batch(ddl) {
+        warn!("FTS5 indisponível neste SQLite (usando fallback LIKE): {e}");
+        return;
+    }
+
+    if !fts_existed {
+        let _ = conn.execute_batch("INSERT INTO images_fts(images_fts) VALUES('rebuild');");
+    }
 }
 
 /// Inicializa o esquema do banco ou aplica migrações incrementais seguras.
@@ -161,36 +252,34 @@ pub fn init_db(db_path: &str) -> Result<()> {
             model_used TEXT,
             error_message TEXT,
             image_hash TEXT,
+            dhash TEXT,
             is_duplicate INTEGER DEFAULT 0,
             image_type TEXT DEFAULT 'unclassified',
+            width INTEGER,
+            height INTEGER,
+            taken_at TEXT,
+            camera_model TEXT,
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
             processed_at TIMESTAMP
         );",
     )?;
 
     let img_cols = table_columns(&conn, "images")?;
-    if !img_cols.contains("people_present") {
-        conn.execute("ALTER TABLE images ADD COLUMN people_present TEXT;", [])?;
-        info!("Coluna 'people_present' adicionada à tabela 'images' com sucesso.");
-    }
-    if !img_cols.contains("image_hash") {
-        conn.execute("ALTER TABLE images ADD COLUMN image_hash TEXT;", [])?;
-        info!("Coluna 'image_hash' adicionada à tabela 'images' com sucesso.");
-    }
-    if !img_cols.contains("is_duplicate") {
-        conn.execute(
-            "ALTER TABLE images ADD COLUMN is_duplicate INTEGER DEFAULT 0;",
-            [],
-        )?;
-        info!("Coluna 'is_duplicate' adicionada à tabela 'images' com sucesso.");
-    }
-    if !img_cols.contains("image_type") {
-        conn.execute(
-            "ALTER TABLE images ADD COLUMN image_type TEXT DEFAULT 'unclassified';",
-            [],
-        )?;
-        info!("Coluna 'image_type' adicionada à tabela 'images' com sucesso.");
-    }
+    ensure_column(&conn, &img_cols, "images", "people_present", "TEXT")?;
+    ensure_column(&conn, &img_cols, "images", "image_hash", "TEXT")?;
+    ensure_column(&conn, &img_cols, "images", "dhash", "TEXT")?;
+    ensure_column(&conn, &img_cols, "images", "is_duplicate", "INTEGER DEFAULT 0")?;
+    ensure_column(
+        &conn,
+        &img_cols,
+        "images",
+        "image_type",
+        "TEXT DEFAULT 'unclassified'",
+    )?;
+    ensure_column(&conn, &img_cols, "images", "width", "INTEGER")?;
+    ensure_column(&conn, &img_cols, "images", "height", "INTEGER")?;
+    ensure_column(&conn, &img_cols, "images", "taken_at", "TEXT")?;
+    ensure_column(&conn, &img_cols, "images", "camera_model", "TEXT")?;
 
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS known_people (
@@ -200,30 +289,54 @@ pub fn init_db(db_path: &str) -> Result<()> {
             first_seen_image_id INTEGER,
             face_crop_path TEXT,
             face_bbox TEXT,
+            embedding BLOB,
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-            FOREIGN KEY (first_seen_image_id) REFERENCES images(id)
+            FOREIGN KEY (first_seen_image_id) REFERENCES images(id) ON DELETE SET NULL
         );",
     )?;
 
     let kp_cols = table_columns(&conn, "known_people")?;
-    if !kp_cols.contains("face_crop_path") {
-        conn.execute("ALTER TABLE known_people ADD COLUMN face_crop_path TEXT;", [])?;
-        info!("Coluna 'face_crop_path' adicionada à tabela 'known_people'.");
-    }
-    if !kp_cols.contains("face_bbox") {
-        conn.execute("ALTER TABLE known_people ADD COLUMN face_bbox TEXT;", [])?;
-        info!("Coluna 'face_bbox' adicionada à tabela 'known_people'.");
-    }
+    ensure_column(&conn, &kp_cols, "known_people", "face_crop_path", "TEXT")?;
+    ensure_column(&conn, &kp_cols, "known_people", "face_bbox", "TEXT")?;
+    ensure_column(&conn, &kp_cols, "known_people", "embedding", "BLOB")?;
+
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS face_detections (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            image_id INTEGER NOT NULL,
+            person_label TEXT,
+            bbox_json TEXT,
+            score REAL,
+            embedding BLOB,
+            crop_path TEXT,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (image_id) REFERENCES images(id) ON DELETE CASCADE
+        );",
+    )?;
 
     conn.execute_batch(
         "CREATE INDEX IF NOT EXISTS idx_images_status ON images(status);
          CREATE INDEX IF NOT EXISTS idx_images_file_path ON images(file_path);
          CREATE INDEX IF NOT EXISTS idx_images_hash ON images(image_hash);
+         CREATE INDEX IF NOT EXISTS idx_images_dhash ON images(dhash);
          CREATE INDEX IF NOT EXISTS idx_images_type ON images(image_type);
-         CREATE INDEX IF NOT EXISTS idx_known_people_label ON known_people(person_label);",
+         CREATE INDEX IF NOT EXISTS idx_images_taken_at ON images(taken_at);
+         CREATE INDEX IF NOT EXISTS idx_known_people_label ON known_people(person_label);
+         CREATE INDEX IF NOT EXISTS idx_face_detections_image ON face_detections(image_id);
+         CREATE INDEX IF NOT EXISTS idx_face_detections_person ON face_detections(person_label);",
     )?;
 
+    init_fts5(&conn);
+
     debug!("Banco de dados inicializado/verificado em: {db_path}");
+    Ok(())
+}
+
+/// Reconstrói o índice FTS5 de forma explícita.
+pub fn rebuild_fts_index(db_path: &str) -> Result<()> {
+    init_db(db_path)?;
+    let conn = get_connection(db_path)?;
+    conn.execute_batch("INSERT INTO images_fts(images_fts) VALUES('rebuild');")?;
     Ok(())
 }
 
@@ -297,6 +410,27 @@ pub fn update_image_description(
     Ok(())
 }
 
+pub fn update_image_metadata(
+    db_path: &str,
+    image_id: i64,
+    width: Option<i64>,
+    height: Option<i64>,
+    taken_at: Option<&str>,
+    camera_model: Option<&str>,
+) -> Result<()> {
+    let conn = get_connection(db_path)?;
+    conn.execute(
+        "UPDATE images
+         SET width = COALESCE(?1, width),
+             height = COALESCE(?2, height),
+             taken_at = COALESCE(?3, taken_at),
+             camera_model = COALESCE(?4, camera_model)
+         WHERE id = ?5",
+        params![width, height, taken_at, camera_model, image_id],
+    )?;
+    Ok(())
+}
+
 pub fn update_image_error(
     db_path: &str,
     image_id: i64,
@@ -315,6 +449,26 @@ pub fn update_image_error(
     Ok(())
 }
 
+pub fn update_image_file_path(
+    db_path: &str,
+    image_id: i64,
+    new_path: &str,
+    new_name: &str,
+    new_size: Option<i64>,
+) -> Result<bool> {
+    init_db(db_path)?;
+    let conn = get_connection(db_path)?;
+    let updated = conn.execute(
+        "UPDATE images
+         SET file_path = ?1,
+             file_name = ?2,
+             file_size = COALESCE(?3, file_size)
+         WHERE id = ?4",
+        params![new_path, new_name, new_size, image_id],
+    )?;
+    Ok(updated > 0)
+}
+
 pub fn reset_errors_to_pending(db_path: &str) -> Result<usize> {
     init_db(db_path)?;
     let conn = get_connection(db_path)?;
@@ -331,7 +485,7 @@ pub fn get_known_people(db_path: &str) -> Result<Vec<KnownPerson>> {
     let conn = get_connection(db_path)?;
     let mut stmt = conn.prepare(
         "SELECT kp.id, kp.person_label, kp.description, kp.first_seen_image_id,
-                kp.face_crop_path, kp.face_bbox, kp.created_at,
+                kp.face_crop_path, kp.face_bbox, kp.embedding, kp.created_at,
                 img.file_path AS first_seen_file_path, img.file_name AS first_seen_file_name
          FROM known_people kp
          LEFT JOIN images img ON kp.first_seen_image_id = img.id
@@ -345,6 +499,7 @@ pub fn get_known_people(db_path: &str) -> Result<Vec<KnownPerson>> {
             first_seen_image_id: row.get("first_seen_image_id")?,
             face_crop_path: row.get("face_crop_path")?,
             face_bbox: row.get("face_bbox")?,
+            embedding: row.get("embedding")?,
             created_at: row.get("created_at")?,
             first_seen_file_path: row.get("first_seen_file_path")?,
             first_seen_file_name: row.get("first_seen_file_name")?,
@@ -361,19 +516,44 @@ pub fn register_known_person(
     face_crop_path: Option<&str>,
     face_bbox: Option<&str>,
 ) -> Result<bool> {
+    register_known_person_with_embedding(
+        db_path,
+        person_label,
+        description,
+        first_seen_image_id,
+        face_crop_path,
+        face_bbox,
+        None,
+    )
+}
+
+pub fn register_known_person_with_embedding(
+    db_path: &str,
+    person_label: &str,
+    description: &str,
+    first_seen_image_id: Option<i64>,
+    face_crop_path: Option<&str>,
+    face_bbox: Option<&str>,
+    embedding: Option<&[u8]>,
+) -> Result<bool> {
     init_db(db_path)?;
     let conn = get_connection(db_path)?;
     let label = person_label.trim();
     let desc = description.trim();
     match conn.execute(
-        "INSERT INTO known_people (person_label, description, first_seen_image_id, face_crop_path, face_bbox)
-         VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![label, desc, first_seen_image_id, face_crop_path, face_bbox],
+        "INSERT INTO known_people (person_label, description, first_seen_image_id, face_crop_path, face_bbox, embedding)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            label,
+            desc,
+            first_seen_image_id,
+            face_crop_path,
+            face_bbox,
+            embedding
+        ],
     ) {
         Ok(_) => {
-            info!(
-                "Nova pessoa catalogada no banco de dados: '{label}' (ID Imagem: {first_seen_image_id:?})"
-            );
+            info!("Nova pessoa catalogada no banco de dados: '{label}' (ID Imagem: {first_seen_image_id:?})");
             Ok(true)
         }
         Err(rusqlite::Error::SqliteFailure(err, _))
@@ -403,6 +583,108 @@ pub fn update_person_face_crop(
     Ok(updated > 0)
 }
 
+pub fn update_known_person_embedding(
+    db_path: &str,
+    person_label: &str,
+    embedding: &[u8],
+) -> Result<bool> {
+    init_db(db_path)?;
+    let conn = get_connection(db_path)?;
+    let updated = conn.execute(
+        "UPDATE known_people SET embedding = ?1 WHERE person_label = ?2",
+        params![embedding, person_label.trim()],
+    )?;
+    Ok(updated > 0)
+}
+
+pub fn insert_face_detection(
+    db_path: &str,
+    image_id: i64,
+    person_label: Option<&str>,
+    bbox_json: Option<&str>,
+    score: Option<f64>,
+    embedding: Option<&[u8]>,
+    crop_path: Option<&str>,
+) -> Result<i64> {
+    init_db(db_path)?;
+    let conn = get_connection(db_path)?;
+    conn.execute(
+        "INSERT INTO face_detections (image_id, person_label, bbox_json, score, embedding, crop_path)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![image_id, person_label, bbox_json, score, embedding, crop_path],
+    )?;
+    Ok(conn.last_insert_rowid())
+}
+
+pub fn delete_face_detections_for_image(db_path: &str, image_id: i64) -> Result<()> {
+    init_db(db_path)?;
+    let conn = get_connection(db_path)?;
+    conn.execute(
+        "DELETE FROM face_detections WHERE image_id = ?1",
+        params![image_id],
+    )?;
+    Ok(())
+}
+
+pub fn get_face_detections_for_image(
+    db_path: &str,
+    image_id: i64,
+) -> Result<Vec<FaceDetectionRecord>> {
+    init_db(db_path)?;
+    let conn = get_connection(db_path)?;
+    let mut stmt = conn.prepare(
+        "SELECT id, image_id, person_label, bbox_json, score, embedding, crop_path, created_at
+         FROM face_detections WHERE image_id = ?1 ORDER BY id ASC",
+    )?;
+    let rows = stmt.query_map(params![image_id], |r| {
+        Ok(FaceDetectionRecord {
+            id: r.get(0)?,
+            image_id: r.get(1)?,
+            person_label: r.get(2)?,
+            bbox_json: r.get(3)?,
+            score: r.get(4)?,
+            embedding: r.get(5)?,
+            crop_path: r.get(6)?,
+            created_at: r.get(7)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+/// Retorna todos os embeddings persistidos associados a cada rótulo de pessoa
+/// (combinando `known_people.embedding` e `face_detections.embedding`).
+pub fn get_persisted_reference_embeddings(db_path: &str) -> Result<HashMap<String, Vec<Vec<u8>>>> {
+    init_db(db_path)?;
+    let conn = get_connection(db_path)?;
+    let mut map: HashMap<String, Vec<Vec<u8>>> = HashMap::new();
+
+    {
+        let mut stmt = conn.prepare(
+            "SELECT person_label, embedding FROM known_people WHERE embedding IS NOT NULL",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?)))?;
+        for r in rows {
+            let (label, blob) = r?;
+            map.entry(label).or_default().push(blob);
+        }
+    }
+    {
+        let mut stmt = conn.prepare(
+            "SELECT person_label, embedding FROM face_detections
+             WHERE person_label IS NOT NULL AND embedding IS NOT NULL",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?)))?;
+        for r in rows {
+            let (label, blob) = r?;
+            let list = map.entry(label).or_default();
+            if !list.iter().any(|existing| existing == &blob) {
+                list.push(blob);
+            }
+        }
+    }
+    Ok(map)
+}
+
 pub fn people_list_contains(raw_people: Option<&str>, label: &str) -> bool {
     let raw = match raw_people {
         Some(r) if !r.is_empty() => r,
@@ -423,6 +705,7 @@ pub fn parse_people_list(raw_people: Option<&str>) -> Vec<String> {
 }
 
 /// Renomeia uma pessoa no catálogo ou unifica (merge) caso `new_label` já exista.
+/// Também atualiza `face_detections.person_label` de forma transacional.
 pub fn rename_or_merge_known_person(
     db_path: &str,
     old_label: &str,
@@ -454,11 +737,11 @@ pub fn rename_or_merge_known_person(
         .optional()?
         .unwrap_or(false);
 
-    let source_desc: Option<String> = tx
+    let source_row: Option<(String, Option<Vec<u8>>)> = tx
         .query_row(
-            "SELECT description FROM known_people WHERE person_label = ?1",
+            "SELECT description, embedding FROM known_people WHERE person_label = ?1",
             params![old_clean],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
 
@@ -501,7 +784,20 @@ pub fn rename_or_merge_known_person(
         affected += 1;
     }
 
+    // Mantém face_detections sincronizada
+    tx.execute(
+        "UPDATE face_detections SET person_label = ?1 WHERE person_label = ?2",
+        params![new_clean, old_clean],
+    )?;
+
     let action = if target_exists {
+        // Se o destino ainda não tem embedding mas a origem tem, preserva
+        if let Some((_, Some(src_emb))) = &source_row {
+            tx.execute(
+                "UPDATE known_people SET embedding = COALESCE(embedding, ?1) WHERE person_label = ?2",
+                params![src_emb, new_clean],
+            )?;
+        }
         tx.execute(
             "DELETE FROM known_people WHERE person_label = ?1",
             params![old_clean],
@@ -515,7 +811,7 @@ pub fn rename_or_merge_known_person(
         info!("Pessoa '{old_clean}' unificada em '{new_clean}' com sucesso ({affected} fotos atualizadas).");
         "merged"
     } else {
-        if let Some(existing_desc) = source_desc {
+        if let Some((existing_desc, _)) = source_row {
             let desc = new_description
                 .map(|d| d.trim().to_string())
                 .unwrap_or(existing_desc);
@@ -561,6 +857,41 @@ pub fn get_person_images(db_path: &str, person_label: &str) -> Result<Vec<ImageR
     Ok(matching)
 }
 
+/// Busca full-text via FTS5 com fallback seguro para `LIKE` caso a consulta tenha sintaxe especial.
+pub fn search_images_fts(db_path: &str, query_text: &str, limit: usize) -> Result<Vec<ImageRecord>> {
+    init_db(db_path)?;
+    let trimmed = query_text.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let conn = get_connection(db_path)?;
+    // Envolve termos simples entre aspas para evitar erros de sintaxe FTS5 em pontuação
+    let safe_query = trimmed
+        .split_whitespace()
+        .map(|tok| format!("\"{}\"", tok.replace('"', "\"\"")))
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    let fts_attempt = conn.prepare(
+        "SELECT i.* FROM images i
+         JOIN images_fts f ON f.rowid = i.id
+         WHERE images_fts MATCH ?1
+         ORDER BY rank
+         LIMIT ?2",
+    );
+
+    if let Ok(mut stmt) = fts_attempt {
+        if let Ok(rows) = stmt.query_map(params![safe_query, limit as i64], row_to_image) {
+            let collected: Result<Vec<_>, _> = rows.collect();
+            if let Ok(list) = collected {
+                return Ok(list);
+            }
+        }
+    }
+
+    search_images(db_path, None, None, Some(trimmed), limit)
+}
+
 pub fn search_images(
     db_path: &str,
     person_label: Option<&str>,
@@ -584,10 +915,12 @@ pub fn search_images(
             let pat = format!("%{q}%");
             params_vec.push(pat.clone());
             let i1 = params_vec.len();
-            params_vec.push(pat);
+            params_vec.push(pat.clone());
             let i2 = params_vec.len();
+            params_vec.push(pat);
+            let i3 = params_vec.len();
             sql.push_str(&format!(
-                " AND (description LIKE ?{i1} OR file_name LIKE ?{i2})"
+                " AND (description LIKE ?{i1} OR file_name LIKE ?{i2} OR COALESCE(camera_model,'') LIKE ?{i3})"
             ));
         }
     }
@@ -618,12 +951,18 @@ pub fn search_images(
 
 pub fn get_people_summary(db_path: &str) -> Result<Vec<PeopleSummary>> {
     let known = get_known_people(db_path)?;
+    let ref_embs = get_persisted_reference_embeddings(db_path)?;
     let mut summary = Vec::with_capacity(known.len());
     for person in known {
         let count = get_person_images(db_path, &person.person_label)?.len();
+        let emb_count = ref_embs
+            .get(&person.person_label)
+            .map(|v| v.len())
+            .unwrap_or(0);
         summary.push(PeopleSummary {
             person,
             photo_count: count,
+            embedding_count: emb_count,
         });
     }
     Ok(summary)
@@ -727,9 +1066,17 @@ pub fn get_statistics(db_path: &str) -> Result<DatabaseStats> {
         processed: q("SELECT COUNT(*) FROM images WHERE status = 'processed'")?,
         pending: q("SELECT COUNT(*) FROM images WHERE status = 'pending'")?,
         errors: q("SELECT COUNT(*) FROM images WHERE status = 'error'")?,
+        skipped: q("SELECT COUNT(*) FROM images WHERE status = 'skipped'")?,
         known_people: q("SELECT COUNT(*) FROM known_people")?,
+        persisted_embeddings: q(
+            "SELECT COUNT(*) FROM known_people WHERE embedding IS NOT NULL",
+        )?,
+        face_detections: q("SELECT COUNT(*) FROM face_detections")?,
         hashed_images: q(
             "SELECT COUNT(*) FROM images WHERE image_hash IS NOT NULL AND image_hash != ''",
+        )?,
+        dhashed_images: q(
+            "SELECT COUNT(*) FROM images WHERE dhash IS NOT NULL AND dhash != ''",
         )?,
         duplicate_groups: q(
             "SELECT COUNT(*) FROM (
@@ -766,6 +1113,93 @@ pub fn update_image_hash(db_path: &str, image_id: i64, image_hash: &str) -> Resu
     Ok(())
 }
 
+pub struct HashMetadataUpdate {
+    pub image_id: i64,
+    pub sha256: Option<String>,
+    pub dhash: Option<String>,
+    pub width: Option<i64>,
+    pub height: Option<i64>,
+    pub taken_at: Option<String>,
+    pub camera_model: Option<String>,
+}
+
+/// Atualiza hashes e metadados EXIF em uma única transação (ideal após cálculo paralelo com `rayon`).
+pub fn update_image_hashes_batch(db_path: &str, updates: &[HashMetadataUpdate]) -> Result<()> {
+    if updates.is_empty() {
+        return Ok(());
+    }
+    init_db(db_path)?;
+    let mut conn = get_connection(db_path)?;
+    let tx = conn.transaction()?;
+    {
+        let mut stmt = tx.prepare(
+            "UPDATE images
+             SET image_hash = COALESCE(?1, image_hash),
+                 dhash = COALESCE(?2, dhash),
+                 width = COALESCE(?3, width),
+                 height = COALESCE(?4, height),
+                 taken_at = COALESCE(?5, taken_at),
+                 camera_model = COALESCE(?6, camera_model)
+             WHERE id = ?7",
+        )?;
+        for u in updates {
+            stmt.execute(params![
+                u.sha256,
+                u.dhash,
+                u.width,
+                u.height,
+                u.taken_at,
+                u.camera_model,
+                u.image_id
+            ])?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+pub struct ImageTypeUpdate {
+    pub image_id: i64,
+    pub image_type: String,
+    pub width: Option<i64>,
+    pub height: Option<i64>,
+    pub taken_at: Option<String>,
+    pub camera_model: Option<String>,
+}
+
+pub fn update_image_types_batch(db_path: &str, updates: &[ImageTypeUpdate]) -> Result<()> {
+    if updates.is_empty() {
+        return Ok(());
+    }
+    init_db(db_path)?;
+    let mut conn = get_connection(db_path)?;
+    let tx = conn.transaction()?;
+    {
+        let mut stmt = tx.prepare(
+            "UPDATE images
+             SET image_type = ?1,
+                 width = COALESCE(?2, width),
+                 height = COALESCE(?3, height),
+                 taken_at = COALESCE(?4, taken_at),
+                 camera_model = COALESCE(?5, camera_model)
+             WHERE id = ?6",
+        )?;
+        for u in updates {
+            let norm = normalize_image_type(&u.image_type);
+            stmt.execute(params![
+                norm,
+                u.width,
+                u.height,
+                u.taken_at,
+                u.camera_model,
+                u.image_id
+            ])?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 pub fn update_image_duplicate_status(
     db_path: &str,
     image_id: i64,
@@ -786,11 +1220,23 @@ pub fn get_images_for_hashing(db_path: &str, force: bool) -> Result<Vec<ImageRec
     let sql = if force {
         "SELECT * FROM images ORDER BY id ASC"
     } else {
-        "SELECT * FROM images WHERE image_hash IS NULL OR image_hash = '' ORDER BY id ASC"
+        "SELECT * FROM images WHERE image_hash IS NULL OR image_hash = '' OR dhash IS NULL OR dhash = '' ORDER BY id ASC"
     };
     let mut stmt = conn.prepare(sql)?;
     let rows = stmt.query_map([], row_to_image)?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+/// Sugere a melhor imagem para manter em um grupo de duplicatas (maior resolução, depois maior tamanho).
+pub fn recommend_keeper_id(images: &[ImageRecord]) -> Option<i64> {
+    images
+        .iter()
+        .max_by_key(|img| {
+            let pixels = img.width.unwrap_or(0).max(0) * img.height.unwrap_or(0).max(0);
+            let size = img.file_size.unwrap_or(0).max(0);
+            (pixels, size, -img.id)
+        })
+        .map(|img| img.id)
 }
 
 pub fn get_duplicate_groups(db_path: &str) -> Result<Vec<DuplicateGroup>> {
@@ -816,9 +1262,11 @@ pub fn get_duplicate_groups(db_path: &str) -> Result<Vec<DuplicateGroup>> {
         let images = img_stmt
             .query_map(params![h], row_to_image)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
+        let rec = recommend_keeper_id(&images);
         groups.push(DuplicateGroup {
             hash: h,
             count: cnt as usize,
+            recommended_keeper_id: rec,
             images,
         });
     }

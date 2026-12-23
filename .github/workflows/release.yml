@@ -1,0 +1,75 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            archive: imagesorter-linux-x86_64.tar.gz
+            bin: imagesorter
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            archive: imagesorter-macos-arm64.tar.gz
+            bin: imagesorter
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: imagesorter-windows-x86_64.zip
+            bin: imagesorter.exe
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake pkg-config
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Package binary and models (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          mkdir -p dist
+          cp target/${{ matrix.target }}/release/${{ matrix.bin }} dist/
+          cp -r models dist/
+          cp README.md dist/
+          tar -czf ${{ matrix.archive }} -C dist .
+
+      - name: Package binary and models (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/"
+          Copy-Item -Recurse "models" "dist/"
+          Copy-Item "README.md" "dist/"
+          Compress-Archive -Path "dist/*" -DestinationPath "${{ matrix.archive }}" -Force
+
+      - name: Upload release artifact
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ matrix.archive }}

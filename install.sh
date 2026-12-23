@@ -146,13 +146,6 @@ detect_os() {
 }
 
 # --- Dependências de sistema ---
-check_openssl_headers() {
-  if have pkg-config && pkg-config --exists openssl 2>/dev/null; then
-    return 0
-  fi
-  return 1
-}
-
 ensure_linux_deps() {
   local missing=()
   (have cc || have gcc) || missing+=("compilador C (gcc)")
@@ -160,10 +153,9 @@ ensure_linux_deps() {
   have cmake || missing+=("cmake")
   have pkg-config || missing+=("pkg-config")
   have curl || missing+=("curl")
-  check_openssl_headers || missing+=("headers OpenSSL (libssl-dev/openssl-devel)")
 
   if [[ "${#missing[@]}" -eq 0 ]]; then
-    ok "Dependências de sistema (Linux) presentes."
+    ok "Dependências de sistema (Linux) presentes (OpenSSL não é mais necessário com tls-rustls)."
     return 0
   fi
 
@@ -179,46 +171,27 @@ ensure_linux_deps() {
   if have apt-get; then
     info "Instalando via apt-get..."
     run_as_root apt-get update
-    run_as_root apt-get install -y build-essential cmake pkg-config libssl-dev curl ca-certificates
+    run_as_root apt-get install -y build-essential cmake pkg-config curl ca-certificates
   elif have dnf; then
     info "Instalando via dnf..."
-    run_as_root dnf install -y gcc gcc-c++ make cmake pkgconf-pkg-config openssl-devel curl ca-certificates
+    run_as_root dnf install -y gcc gcc-c++ make cmake pkgconf-pkg-config curl ca-certificates
   elif have yum; then
     info "Instalando via yum..."
-    run_as_root yum install -y gcc gcc-c++ make cmake pkgconfig openssl-devel curl ca-certificates
+    run_as_root yum install -y gcc gcc-c++ make cmake pkgconfig curl ca-certificates
   elif have pacman; then
     info "Instalando via pacman..."
-    run_as_root pacman -Sy --needed --noconfirm base-devel cmake pkgconf openssl curl ca-certificates
+    run_as_root pacman -Sy --needed --noconfirm base-devel cmake pkgconf curl ca-certificates
   elif have zypper; then
     info "Instalando via zypper..."
-    run_as_root zypper --non-interactive install gcc gcc-c++ make cmake pkg-config libopenssl-devel curl ca-certificates
+    run_as_root zypper --non-interactive install gcc gcc-c++ make cmake pkg-config curl ca-certificates
   elif have apk; then
     info "Instalando via apk..."
-    run_as_root apk add --no-cache build-base cmake pkgconfig openssl-dev curl ca-certificates
+    run_as_root apk add --no-cache build-base cmake pkgconfig curl ca-certificates
   else
-    die "Gerenciador de pacotes não reconhecido. Instale manualmente: gcc, g++, make, cmake, pkg-config, openssl dev e curl."
+    die "Gerenciador de pacotes não reconhecido. Instale manualmente: gcc, g++, make, cmake, pkg-config e curl."
   fi
 
   ok "Dependências de sistema (Linux) instaladas."
-}
-
-configure_macos_openssl_env() {
-  if check_openssl_headers; then
-    return 0
-  fi
-  local prefix=""
-  if [[ -d /opt/homebrew/opt/openssl@3 ]]; then
-    prefix="/opt/homebrew/opt/openssl@3"
-  elif [[ -d /usr/local/opt/openssl@3 ]]; then
-    prefix="/usr/local/opt/openssl@3"
-  elif have brew; then
-    prefix="$(brew --prefix openssl@3 2>/dev/null || true)"
-  fi
-  if [[ -n "$prefix" && -d "$prefix" ]]; then
-    export OPENSSL_DIR="$prefix"
-    export PKG_CONFIG_PATH="$prefix/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
-    info "Usando OpenSSL em: $prefix"
-  fi
 }
 
 ensure_macos_deps() {
@@ -229,8 +202,6 @@ ensure_macos_deps() {
   have cmake || missing+=("cmake")
   have pkg-config || missing+=("pkg-config")
   have curl || missing+=("curl")
-  configure_macos_openssl_env
-  check_openssl_headers || missing+=("openssl@3")
 
   if [[ "${#missing[@]}" -eq 0 ]]; then
     ok "Dependências de sistema (macOS) presentes."
@@ -261,7 +232,7 @@ ensure_macos_deps() {
         eval "$(/usr/local/bin/brew shellenv)"
       fi
     else
-      die "Instale o Homebrew (https://brew.sh) ou instale manualmente: cmake, pkg-config e openssl@3."
+      die "Instale o Homebrew (https://brew.sh) ou instale manualmente: cmake, pkg-config e curl."
     fi
   fi
 
@@ -269,12 +240,10 @@ ensure_macos_deps() {
   have cmake || brew_pkgs+=("cmake")
   have pkg-config || brew_pkgs+=("pkg-config")
   have curl || brew_pkgs+=("curl")
-  check_openssl_headers || brew_pkgs+=("openssl@3")
 
   if [[ "${#brew_pkgs[@]}" -gt 0 ]]; then
     if confirm "Deseja instalar via Homebrew (${brew_pkgs[*]})?"; then
       brew install "${brew_pkgs[@]}"
-      configure_macos_openssl_env
     else
       die "Instale manualmente via Homebrew: brew install ${brew_pkgs[*]}"
     fi

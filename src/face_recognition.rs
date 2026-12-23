@@ -1,8 +1,10 @@
 //! Comparação facial biométrica local conservadora usando SFace + YuNet via ONNX Runtime (`ort`).
-//! Nunca usa descrições textuais como critério de identidade.
+//! Suporta embeddings persistidos em SQLite (`known_people.embedding` e `face_detections.embedding`)
+//! com múltiplas referências por pessoa, além de cache em memória por assinatura de arquivo.
 
 use crate::db::KnownPerson;
 use crate::face_cropper::{resolve_model_path, verify_file_sha256, FaceDetection, YuNetDetector};
+use crate::image_utils::blob_to_embedding;
 use anyhow::{anyhow, bail, Context, Result};
 use image::imageops::FilterType;
 use image::{DynamicImage, Rgb, RgbImage};
@@ -63,6 +65,12 @@ pub struct MatchResult {
     pub score: Option<f64>,
 }
 
+#[derive(Debug, Clone)]
+pub struct MatchWithEmbedding {
+    pub match_result: MatchResult,
+    pub embedding: Option<[f64; 128]>,
+}
+
 struct MatcherInner {
     recognizer: Option<Session>,
     cache: HashMap<PathBuf, (Option<FileSignature>, Option<[f64; 128]>)>,
@@ -101,7 +109,6 @@ impl FaceIdentityMatcher {
         if inner.recognizer.is_some() {
             return Ok(());
         }
-        // Garante que YuNet também está disponível e íntegro.
         let _ = YuNetDetector::global()?;
         let sface_path = resolve_model_path(SFACE_FILENAME);
         verify_file_sha256(&sface_path, SFACE_SHA256, "SFace")?;
@@ -160,10 +167,7 @@ impl FaceIdentityMatcher {
         }
         let eyes_y = (l[0].1 + l[1].1) * 0.5;
         let mouth_y = (l[3].1 + l[4].1) * 0.5;
-        if mouth_y - eyes_y < 0.08 * face.h || !(eyes_y < l[2].1 && l[2].1 < mouth_y) {
-            return false;
-        }
-        true
+        mouth_y - eyes_y >= 0.08 * face.h && eyes_y < l[2].1 && l[2].1 < mouth_y
     }
 
     fn compute_embedding(recognizer: &mut Session, crop: &DynamicImage) -> Result<Option<[f64; 128]>> {
@@ -188,13 +192,11 @@ impl FaceIdentityMatcher {
         let detector = YuNetDetector::global()?;
         let mut chosen: Option<(FaceDetection, RgbImage)> = None;
 
-        // 1. Tentativa direta
         let dets = detector.detect_faces(&DynamicImage::ImageRgb8(rgb.clone()), 0.85, 0.3, (16, 16))?;
         if dets.len() == 1 && Self::validate_face_geometry(&dets[0], w, h, scale) {
             chosen = Some((dets.into_iter().next().unwrap(), rgb.clone()));
         }
 
-        // 2. Tentativa com padding reflexivo (25% de contexto) para recortes justos
         if chosen.is_none() && w.min(h) >= 32 {
             let pad_x = ((w as f32 * 0.25) as u32).max(16);
             let pad_y = ((h as f32 * 0.25) as u32).max(16);
@@ -215,17 +217,15 @@ impl FaceIdentityMatcher {
             return Ok(None);
         };
 
-        // OpenCV FaceRecognizerSF usa swapRB=true (RGB), scalefactor=1.0, mean=0.
-        // A normalização (x - 127.5) / 128 já está embutida no grafo ONNX.
         let plane = SFACE_INPUT_SIZE * SFACE_INPUT_SIZE;
         let mut input = vec![0.0f32; 3 * plane];
         for y in 0..SFACE_INPUT_SIZE {
             for x in 0..SFACE_INPUT_SIZE {
                 let p = aligned.get_pixel(x as u32, y as u32);
                 let idx = y * SFACE_INPUT_SIZE + x;
-                input[idx] = p[0] as f32; // R
-                input[plane + idx] = p[1] as f32; // G
-                input[2 * plane + idx] = p[2] as f32; // B
+                input[idx] = p[0] as f32;
+                input[plane + idx] = p[1] as f32;
+                input[2 * plane + idx] = p[2] as f32;
             }
         }
 
@@ -256,7 +256,7 @@ impl FaceIdentityMatcher {
         Ok(Some(vec))
     }
 
-    fn reference_embedding(
+    fn reference_embedding_from_file(
         inner: &mut MatcherInner,
         face_crop_path: Option<&str>,
     ) -> Result<Option<[f64; 128]>> {
@@ -275,7 +275,7 @@ impl FaceIdentityMatcher {
 
         let mut embedding = None;
         if sig.is_some() {
-            match image::open(&path) {
+            match crate::image_utils::open_image_oriented(&path) {
                 Ok(img) => {
                     if let Some(ref mut rec) = inner.recognizer {
                         embedding = Self::compute_embedding(rec, &img)?;
@@ -296,13 +296,28 @@ impl FaceIdentityMatcher {
         Ok(embedding)
     }
 
-    /// Compara um recorte facial contra as referências de `known_people`.
-    pub fn match_crop(
+    /// Calcula e retorna o embedding 128-D L2-normalizado de um recorte facial.
+    pub fn compute_crop_embedding(&self, crop: &DynamicImage) -> Result<Option<[f64; 128]>> {
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| anyhow!("Lock do FaceIdentityMatcher envenenado"))?;
+        Self::ensure_loaded(&mut inner)?;
+        match inner.recognizer.as_mut() {
+            Some(rec) => Self::compute_embedding(rec, crop),
+            None => bail!("Modelo SFace não carregado"),
+        }
+    }
+
+    /// Compara um recorte facial contra pessoas conhecidas (priorizando embeddings persistidos
+    /// no SQLite e suportando múltiplas referências por pessoa).
+    pub fn match_crop_with_refs(
         &self,
         crop: &DynamicImage,
         known_people: &[KnownPerson],
+        persisted_refs: &HashMap<String, Vec<[f64; 128]>>,
         excluded_labels: &[String],
-    ) -> Result<MatchResult> {
+    ) -> Result<MatchWithEmbedding> {
         let mut inner = self
             .inner
             .lock()
@@ -315,75 +330,133 @@ impl FaceIdentityMatcher {
         };
 
         let Some(embedding) = emb else {
-            return Ok(MatchResult {
-                person_label: None,
-                status: "low_quality".to_string(),
-                score: None,
+            return Ok(MatchWithEmbedding {
+                match_result: MatchResult {
+                    person_label: None,
+                    status: "low_quality".to_string(),
+                    score: None,
+                },
+                embedding: None,
             });
         };
 
         let mut scores: HashMap<String, f64> = HashMap::new();
+
+        // 1. Embeddings persistidos (múltiplos ângulos/recortes por pessoa)
+        for (label, emb_list) in persisted_refs {
+            for ref_emb in emb_list {
+                let s = cosine_dot(&embedding, ref_emb);
+                let entry = scores.entry(label.clone()).or_insert(-1.0);
+                if s > *entry {
+                    *entry = s;
+                }
+            }
+        }
+
+        // 2. Complementa com pessoas conhecidas (BLOB em `known_people` ou arquivo `face_crop_path`)
         for person in known_people {
             let label = person.person_label.trim();
             if label.is_empty() {
                 continue;
             }
-            let Some(ref_emb) = Self::reference_embedding(&mut inner, person.face_crop_path.as_deref())? else {
+            if let Some(ref blob) = person.embedding {
+                if let Some(ref_emb) = blob_to_embedding(blob) {
+                    let s = cosine_dot(&embedding, &ref_emb);
+                    let entry = scores.entry(label.to_string()).or_insert(-1.0);
+                    if s > *entry {
+                        *entry = s;
+                    }
+                    continue;
+                }
+            }
+            if persisted_refs.contains_key(label) {
                 continue;
-            };
-            let s = cosine_dot(&embedding, &ref_emb);
-            let entry = scores.entry(label.to_string()).or_insert(-1.0);
-            if s > *entry {
-                *entry = s;
+            }
+            if let Some(ref_emb) =
+                Self::reference_embedding_from_file(&mut inner, person.face_crop_path.as_deref())?
+            {
+                let s = cosine_dot(&embedding, &ref_emb);
+                let entry = scores.entry(label.to_string()).or_insert(-1.0);
+                if s > *entry {
+                    *entry = s;
+                }
             }
         }
 
-        if scores.is_empty() {
-            return Ok(MatchResult {
+        let match_result = if scores.is_empty() {
+            MatchResult {
                 person_label: None,
                 status: "new".to_string(),
                 score: None,
-            });
-        }
-
-        let mut ranked: Vec<(String, f64)> = scores.into_iter().collect();
-        ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
-
-        let excluded: HashSet<&str> = excluded_labels.iter().map(|s| s.as_str()).collect();
-        let (best_label, best_score) = &ranked[0];
-
-        let status = if excluded.contains(best_label.as_str()) {
-            "ambiguous"
-        } else if *best_score < self.threshold {
-            "new"
-        } else if ranked.len() > 1
-            && (*best_score == ranked[1].1 || *best_score - ranked[1].1 < self.margin)
-        {
-            "ambiguous"
+            }
         } else {
-            "matched"
+            let mut ranked: Vec<(String, f64)> = scores.into_iter().collect();
+            ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+            let excluded: HashSet<&str> = excluded_labels.iter().map(|s| s.as_str()).collect();
+            let (best_label, best_score) = &ranked[0];
+
+            let status = if excluded.contains(best_label.as_str()) {
+                "ambiguous"
+            } else if *best_score < self.threshold {
+                "new"
+            } else if ranked.len() > 1
+                && (*best_score == ranked[1].1 || *best_score - ranked[1].1 < self.margin)
+            {
+                "ambiguous"
+            } else {
+                "matched"
+            };
+
+            MatchResult {
+                person_label: if status == "matched" {
+                    Some(best_label.clone())
+                } else {
+                    None
+                },
+                status: status.to_string(),
+                score: Some(*best_score),
+            }
         };
 
-        Ok(MatchResult {
-            person_label: if status == "matched" {
-                Some(best_label.clone())
-            } else {
-                None
-            },
-            status: status.to_string(),
-            score: Some(*best_score),
+        Ok(MatchWithEmbedding {
+            match_result,
+            embedding: Some(embedding),
         })
     }
 
-    /// Retorna a similaridade cosseno entre recortes faciais de duas pessoas cadastradas.
+    /// Compatibilidade direta: compara um recorte usando `known_people` (embedding BLOB ou `face_crop_path`).
+    pub fn match_crop(
+        &self,
+        crop: &DynamicImage,
+        known_people: &[KnownPerson],
+        excluded_labels: &[String],
+    ) -> Result<MatchResult> {
+        let empty = HashMap::new();
+        Ok(self
+            .match_crop_with_refs(crop, known_people, &empty, excluded_labels)?
+            .match_result)
+    }
+
+    /// Retorna a similaridade cosseno entre duas pessoas (usando BLOB persistido quando disponível).
     pub fn compare_people(&self, first: &KnownPerson, second: &KnownPerson) -> Result<Option<f64>> {
         let mut inner = self
             .inner
             .lock()
             .map_err(|_| anyhow!("Lock do FaceIdentityMatcher envenenado"))?;
-        Self::ensure_loaded(&mut inner)?;
-        let e1 = Self::reference_embedding(&mut inner, first.face_crop_path.as_deref())?;
-        let e2 = Self::reference_embedding(&mut inner, second.face_crop_path.as_deref())?;
+
+        let mut get_emb = |p: &KnownPerson| -> Result<Option<[f64; 128]>> {
+            if let Some(ref blob) = p.embedding {
+                if let Some(e) = blob_to_embedding(blob) {
+                    return Ok(Some(e));
+                }
+            }
+            Self::ensure_loaded(&mut inner)?;
+            Self::reference_embedding_from_file(&mut inner, p.face_crop_path.as_deref())
+        };
+
+        let e1 = get_emb(first)?;
+        let e2 = get_emb(second)?;
         Ok(match (e1, e2) {
             (Some(a), Some(b)) => Some(cosine_dot(&a, &b)),
             _ => None,
@@ -391,7 +464,7 @@ impl FaceIdentityMatcher {
     }
 }
 
-fn cosine_dot(a: &[f64; 128], b: &[f64; 128]) -> f64 {
+pub fn cosine_dot(a: &[f64; 128], b: &[f64; 128]) -> f64 {
     let mut dot = 0.0f64;
     for i in 0..128 {
         dot += a[i] * b[i];

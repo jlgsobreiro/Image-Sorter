@@ -120,6 +120,13 @@ pub struct YuNetDetector {
     session: Mutex<Session>,
 }
 
+struct PatchTransform {
+    scale_x: f32,
+    scale_y: f32,
+    offset_x: f32,
+    offset_y: f32,
+}
+
 static GLOBAL_YUNET: OnceLock<Result<YuNetDetector, String>> = OnceLock::new();
 
 static GLOBAL_ORT_ENV: OnceLock<Result<ort::environment::Environment, String>> = OnceLock::new();
@@ -171,11 +178,10 @@ impl YuNetDetector {
         rgb: &RgbImage,
         score_threshold: f32,
         nms_threshold: f32,
-        scale_back_x: f32,
-        scale_back_y: f32,
-        offset_x: f32,
-        offset_y: f32,
+        tf: PatchTransform,
     ) -> Result<Vec<FaceDetection>> {
+        let (scale_back_x, scale_back_y, offset_x, offset_y) =
+            (tf.scale_x, tf.scale_y, tf.offset_x, tf.offset_y);
         let src_w = rgb.width();
         let src_h = rgb.height();
         let max_side = src_w.max(src_h).max(1) as f32;
@@ -306,10 +312,12 @@ impl YuNetDetector {
             &rgb,
             score_threshold,
             nms_threshold,
-            1.0,
-            1.0,
-            0.0,
-            0.0,
+            PatchTransform {
+                scale_x: 1.0,
+                scale_y: 1.0,
+                offset_x: 0.0,
+                offset_y: 0.0,
+            },
         )?;
 
         // 2. Para imagens grandes (>640px), executa tiles sobrepostos (em base máx 1280px)
@@ -343,10 +351,12 @@ impl YuNetDetector {
                         &patch,
                         score_threshold,
                         nms_threshold,
-                        inv_scale_x,
-                        inv_scale_y,
-                        *tx as f32 * inv_scale_x,
-                        *ty as f32 * inv_scale_y,
+                        PatchTransform {
+                            scale_x: inv_scale_x,
+                            scale_y: inv_scale_y,
+                            offset_x: *tx as f32 * inv_scale_x,
+                            offset_y: *ty as f32 * inv_scale_y,
+                        },
                     )?;
                     all.extend(found);
                 }
@@ -434,7 +444,7 @@ pub fn detect_faces_in_image(
     Ok(boxes)
 }
 
-/// Detecta rostos localmente a partir do caminho no disco.
+/// Detecta rostos localmente a partir do caminho no disco (já aplicando orientação EXIF).
 pub fn detect_faces_local(
     path: &Path,
     min_size: (u32, u32),
@@ -442,8 +452,7 @@ pub fn detect_faces_local(
     if !path.is_file() {
         bail!("Arquivo não encontrado: {}", path.display());
     }
-    let img = image::open(path)
-        .with_context(|| format!("Falha ao abrir imagem '{}'", path.display()))?;
+    let img = crate::image_utils::open_image_oriented(path)?;
     detect_faces_in_image(&img, min_size)
 }
 
@@ -527,8 +536,7 @@ pub fn extract_face_crops_in_memory(
     if !path.is_file() {
         bail!("Arquivo não encontrado: {}", path.display());
     }
-    let img = image::open(path)
-        .with_context(|| format!("Falha ao abrir imagem '{}'", path.display()))?;
+    let img = crate::image_utils::open_image_oriented(path)?;
     extract_face_crops_from_image(&img, bboxes, padding_pct, max_dim)
 }
 
@@ -561,7 +569,8 @@ pub fn parse_bounding_box(raw_bbox: &str, img_width: u32, img_height: u32) -> Op
                 arr[2].as_f64()?,
                 arr[3].as_f64()?,
             ]
-        } else if let Some(obj) = val.as_object() {
+        } else {
+            let obj = val.as_object()?;
             if let Some(arr) = obj.get("box_2d").and_then(|v| v.as_array()) {
                 if arr.len() < 4 {
                     return None;
@@ -580,8 +589,6 @@ pub fn parse_bounding_box(raw_bbox: &str, img_width: u32, img_height: u32) -> Op
                     obj.get("xmax")?.as_f64()?,
                 ]
             }
-        } else {
-            return None;
         }
     } else {
         let re = Regex::new(r"[-+]?\d*\.?\d+").ok()?;
@@ -656,7 +663,7 @@ pub fn crop_face(
         warn!("Imagem não encontrada para recorte: {}", image_path.display());
         return None;
     }
-    let img = match image::open(image_path) {
+    let img = match crate::image_utils::open_image_oriented(image_path) {
         Ok(i) => i,
         Err(e) => {
             error!(

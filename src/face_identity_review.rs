@@ -1,12 +1,15 @@
-//! Localiza pares de pessoas catalogadas com similaridade facial biométrica para revisão manual.
+//! Revisão biométrica de pessoas semelhantes e agrupamento automático (clustering)
+//! respeitando co-ocorrência na mesma fotografia.
 
 use crate::db::{
-    get_connection, get_known_people, rename_or_merge_known_person, KnownPerson,
+    get_connection, get_known_people, get_persisted_reference_embeddings,
+    rename_or_merge_known_person, KnownPerson,
 };
-use crate::face_recognition::FaceIdentityMatcher;
+use crate::face_recognition::{cosine_dot, FaceIdentityMatcher};
+use crate::image_utils::blob_to_embedding;
 use crate::prompt::{pause_enter, prompt_line};
 use anyhow::{bail, Result};
-use log::debug;
+use log::{debug, info};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
@@ -22,6 +25,13 @@ pub struct SimilarPairCandidate {
     pub co_occurs: bool,
     pub first_photo_count: usize,
     pub second_photo_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PersonCluster {
+    pub canonical_label: String,
+    pub members: Vec<String>,
+    pub merged_count: usize,
 }
 
 fn unordered_pair_key(a: &str, b: &str) -> (String, String) {
@@ -83,8 +93,33 @@ pub fn get_people_cooccurrence_and_counts(
     (cooccurring, counts)
 }
 
+fn max_similarity_between_people(
+    first: &KnownPerson,
+    second: &KnownPerson,
+    persisted: &HashMap<String, Vec<[f64; 128]>>,
+    matcher: &FaceIdentityMatcher,
+) -> Result<Option<f64>> {
+    if let (Some(l1), Some(l2)) = (
+        persisted.get(&first.person_label),
+        persisted.get(&second.person_label),
+    ) {
+        let mut best = f64::NEG_INFINITY;
+        for a in l1 {
+            for b in l2 {
+                let s = cosine_dot(a, b);
+                if s > best {
+                    best = s;
+                }
+            }
+        }
+        if best.is_finite() {
+            return Ok(Some(best));
+        }
+    }
+    matcher.compare_people(first, second)
+}
+
 /// Retorna pares acima de `min_similarity`, ordenados do mais para o menos similar.
-/// Nunca mescla registros automaticamente — serve apenas para priorizar revisão humana.
 pub fn find_similar_people(
     db_path: &str,
     min_similarity: f64,
@@ -97,15 +132,23 @@ pub fn find_similar_people(
     let people: Vec<KnownPerson> = get_known_people(db_path)?
         .into_iter()
         .filter(|p| {
-            p.face_crop_path
-                .as_deref()
-                .is_some_and(|s| !s.trim().is_empty())
+            p.embedding.is_some()
+                || p.face_crop_path
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
         })
         .collect();
 
     if people.len() < 2 {
         return Ok(Vec::new());
     }
+
+    let persisted_raw = get_persisted_reference_embeddings(db_path)?;
+    let persisted: HashMap<String, Vec<[f64; 128]>> = persisted_raw
+        .into_iter()
+        .map(|(k, v)| (k, v.into_iter().filter_map(|b| blob_to_embedding(&b)).collect()))
+        .filter(|(_, v): &(_, Vec<[f64; 128]>)| !v.is_empty())
+        .collect();
 
     let (cooccurring, counts) = get_people_cooccurrence_and_counts(db_path);
     let matcher = FaceIdentityMatcher::default_conservative()?;
@@ -115,7 +158,8 @@ pub fn find_similar_people(
         for j in (i + 1)..people.len() {
             let first = &people[i];
             let second = &people[j];
-            let Some(score) = matcher.compare_people(first, second)? else {
+            let Some(score) = max_similarity_between_people(first, second, &persisted, &matcher)?
+            else {
                 continue;
             };
             if score < min_similarity {
@@ -152,13 +196,118 @@ pub fn find_similar_people(
     Ok(candidates)
 }
 
+/// Agrupa automaticamente pessoas com similaridade >= `min_similarity` (Union-Find seguro)
+/// sem nunca fundir pessoas que aparecem juntas na mesma foto (co-ocorrência).
+/// Quando `apply == true`, executa a fusão no banco mantendo o rótulo com mais fotos (ou mais antigo).
+pub fn cluster_similar_people(
+    db_path: &str,
+    min_similarity: f64,
+    apply: bool,
+) -> Result<Vec<PersonCluster>> {
+    let pairs = find_similar_people(db_path, min_similarity, true)?;
+    if pairs.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let (cooccurring, counts) = get_people_cooccurrence_and_counts(db_path);
+    let mut labels: Vec<String> = Vec::new();
+    let mut idx_map: HashMap<String, usize> = HashMap::new();
+    for p in &pairs {
+        for lbl in [&p.first.person_label, &p.second.person_label] {
+            if !idx_map.contains_key(lbl) {
+                idx_map.insert(lbl.clone(), labels.len());
+                labels.push(lbl.clone());
+            }
+        }
+    }
+
+    let n = labels.len();
+    let mut parent: Vec<usize> = (0..n).collect();
+    let mut members: Vec<HashSet<String>> = labels
+        .iter()
+        .map(|l| {
+            let mut s = HashSet::new();
+            s.insert(l.clone());
+            s
+        })
+        .collect();
+
+    fn find(parent: &mut [usize], mut x: usize) -> usize {
+        while parent[x] != x {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+        }
+        x
+    }
+
+    for p in &pairs {
+        let ra = find(&mut parent, idx_map[&p.first.person_label]);
+        let rb = find(&mut parent, idx_map[&p.second.person_label]);
+        if ra == rb {
+            continue;
+        }
+        // Verifica se algum membro de ra co-ocorre com algum membro de rb
+        let conflict = members[ra].iter().any(|la| {
+            members[rb]
+                .iter()
+                .any(|lb| cooccurring.contains(&unordered_pair_key(la, lb)))
+        });
+        if conflict {
+            continue;
+        }
+        parent[rb] = ra;
+        let moved: Vec<String> = members[rb].drain().collect();
+        members[ra].extend(moved);
+    }
+
+    let mut groups: HashMap<usize, Vec<String>> = HashMap::new();
+    for (i, lbl) in labels.into_iter().enumerate() {
+        let r = find(&mut parent, i);
+        groups.entry(r).or_default().push(lbl);
+    }
+
+    let mut result = Vec::new();
+    for (_, mut g) in groups {
+        if g.len() < 2 {
+            continue;
+        }
+        // Escolhe como canônico quem tem mais fotos (empate: ordem alfabética)
+        g.sort_by(|a, b| {
+            counts
+                .get(b)
+                .unwrap_or(&0)
+                .cmp(counts.get(a).unwrap_or(&0))
+                .then_with(|| a.cmp(b))
+        });
+        let canonical = g[0].clone();
+        let mut merged_count = 0usize;
+        if apply {
+            for other in &g[1..] {
+                let r = rename_or_merge_known_person(db_path, other, &canonical, None)?;
+                merged_count += r.affected_images;
+            }
+            info!(
+                "Cluster unificado em '{}': {:?} ({merged_count} fotos atualizadas)",
+                canonical,
+                &g[1..]
+            );
+        }
+        result.push(PersonCluster {
+            canonical_label: canonical,
+            members: g,
+            merged_count,
+        });
+    }
+    Ok(result)
+}
+
 /// Interface de terminal para revisar e unificar pessoas com rostos semelhantes.
 pub fn run_cli_similar_people_review(db_path: &str, min_similarity: f64) -> Result<()> {
     println!("\n{}", "=".repeat(65));
     println!("REVISAO FACIAL INTERATIVA DE PESSOAS SEMELHANTES");
     println!("{}", "=".repeat(65));
     println!("Limiar de similaridade biometrica: >= {min_similarity:.2}");
-    println!("Calculando correspondencias nos recortes faciais locais...");
+    println!("Calculando correspondencias nos embeddings/recortes locais...");
 
     let mut candidates = find_similar_people(db_path, min_similarity, false)?;
     if candidates.is_empty() {
@@ -225,8 +374,12 @@ pub fn run_cli_similar_people_review(db_path: &str, min_similarity: f64) -> Resu
                 .unwrap_or_default()
                 .to_lowercase();
                 if confirm == "s" {
-                    let res =
-                        rename_or_merge_known_person(db_path, &p_b.person_label, &p_a.person_label, None)?;
+                    let res = rename_or_merge_known_person(
+                        db_path,
+                        &p_b.person_label,
+                        &p_a.person_label,
+                        None,
+                    )?;
                     println!(
                         "[OK] Sucesso: {} imagem(ns) atualizada(s).",
                         res.affected_images
@@ -242,8 +395,12 @@ pub fn run_cli_similar_people_review(db_path: &str, min_similarity: f64) -> Resu
                 .unwrap_or_default()
                 .to_lowercase();
                 if confirm == "s" {
-                    let res =
-                        rename_or_merge_known_person(db_path, &p_a.person_label, &p_b.person_label, None)?;
+                    let res = rename_or_merge_known_person(
+                        db_path,
+                        &p_a.person_label,
+                        &p_b.person_label,
+                        None,
+                    )?;
                     println!(
                         "[OK] Sucesso: {} imagem(ns) atualizada(s).",
                         res.affected_images

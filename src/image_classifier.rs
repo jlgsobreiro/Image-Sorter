@@ -4,9 +4,10 @@
 
 use crate::db::{
     get_image_type_statistics, get_images_for_classification, get_real_photos, init_db,
-    update_image_type,
+    update_image_type, update_image_types_batch,
 };
 use crate::duplicate_finder::unique_target_name;
+use crate::image_utils::{open_image_oriented, read_exif_metadata};
 use crate::prompt::{open_in_system, prompt_line, select_directory};
 use anyhow::Result;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -15,14 +16,15 @@ use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
 use image::{DynamicImage, Rgb, RgbImage};
 use log::{debug, error, info, warn};
+use rayon::prelude::*;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, File};
-use std::io::{BufReader, Cursor};
+use std::fs;
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 pub const DEFAULT_OLLAMA_URL: &str = "http://localhost:11434";
@@ -80,21 +82,6 @@ const SCREEN_RESOLUTIONS: &[(u32, u32)] = &[
     (1792, 828),
     (1080, 2160),
     (2160, 1080),
-];
-
-const SCREENSHOT_TOOL_KEYWORDS: &[&str] = &[
-    "snipping",
-    "lightshot",
-    "sharex",
-    "flameshot",
-    "screenshot",
-    "greenshot",
-    "gyazo",
-    "screencap",
-    "screen-capture",
-    "snagit",
-    "captura",
-    "print",
 ];
 
 pub fn image_type_label(image_type: &str) -> &'static str {
@@ -178,57 +165,14 @@ pub fn rgb_to_gray(rgb: &RgbImage) -> Vec<u8> {
 }
 
 fn read_exif_hints(path: &Path) -> (bool, f64, bool, String) {
-    let mut has_camera_exif = false;
-    let mut exif_photo_score = 0.0;
-    let mut exif_software_screenshot = false;
-    let mut make = String::new();
-    let mut model = String::new();
-
-    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-        let lower = name.to_lowercase();
-        if ["screenshot", "print", "captura de tela", "captura_de_tela", "screencap"]
-            .iter()
-            .any(|k| lower.contains(k))
-        {
-            exif_software_screenshot = true;
-        }
-    }
-
-    if let Ok(file) = File::open(path) {
-        let mut reader = BufReader::new(file);
-        if let Ok(exif) = exif::Reader::new().read_from_container(&mut reader) {
-            if let Some(f) = exif.get_field(exif::Tag::Make, exif::In::PRIMARY) {
-                make = f.display_value().to_string().trim().trim_matches('"').to_string();
-            }
-            if let Some(f) = exif.get_field(exif::Tag::Model, exif::In::PRIMARY) {
-                model = f.display_value().to_string().trim().trim_matches('"').to_string();
-            }
-            if let Some(f) = exif.get_field(exif::Tag::Software, exif::In::PRIMARY) {
-                let sw = f.display_value().to_string().to_lowercase();
-                if SCREENSHOT_TOOL_KEYWORDS.iter().any(|k| sw.contains(k)) {
-                    exif_software_screenshot = true;
-                }
-            }
-            if !make.is_empty() || !model.is_empty() {
-                has_camera_exif = true;
-                exif_photo_score = 1.0;
-            }
-            for tag in [
-                exif::Tag::FNumber,
-                exif::Tag::PhotographicSensitivity,
-                exif::Tag::ExposureTime,
-                exif::Tag::FocalLength,
-            ] {
-                if exif.get_field(tag, exif::In::PRIMARY).is_some() {
-                    has_camera_exif = true;
-                    exif_photo_score = 1.0;
-                }
-            }
-        }
-    }
-
-    let details = format!("{make} {model}").trim().to_string();
-    (has_camera_exif, exif_photo_score, exif_software_screenshot, details)
+    let meta = read_exif_metadata(path);
+    let score = if meta.has_camera_exif { 1.0 } else { 0.0 };
+    (
+        meta.has_camera_exif,
+        score,
+        meta.exif_software_screenshot,
+        meta.camera_details(),
+    )
 }
 
 fn clamp_idx(i: isize, len: usize) -> usize {
@@ -438,7 +382,7 @@ impl FastImageClassifier {
             error!("Arquivo não encontrado: {}", path.display());
             return None;
         }
-        let img = match image::open(path) {
+        let img = match open_image_oriented(path) {
             Ok(i) => i,
             Err(e) => {
                 error!("Erro ao abrir imagem '{}': {e}", path.display());
@@ -479,7 +423,7 @@ impl FastImageClassifier {
                 features: None,
             };
         }
-        match image::open(path) {
+        match open_image_oriented(path) {
             Ok(img) => Self::classify_image(&img, Some(path)),
             Err(e) => {
                 error!("Erro ao decodificar '{}': {e}", path.display());
@@ -995,38 +939,86 @@ pub fn classify_images_batch(
     let mut interrupted = false;
     let t_start = Instant::now();
 
-    for (i, row) in images.iter().enumerate() {
-        if stop_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
-            info!("Classificação interrompida pelo usuário.");
-            interrupted = true;
-            break;
-        }
-        let t0 = Instant::now();
-        let res = if is_local {
-            FastImageClassifier::classify_path(Path::new(&row.file_path))
-        } else {
-            classify_image_with_ai(Path::new(&row.file_path), "ollama", model, base_url, 45)
-        };
-        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    if is_local {
+        let done_counter = AtomicUsize::new(0);
+        let interrupted_flag = AtomicBool::new(false);
+        let results: Vec<Option<crate::db::ImageTypeUpdate>> = images
+            .par_iter()
+            .map(|row| {
+                if stop_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
+                    interrupted_flag.store(true, Ordering::Relaxed);
+                    return None;
+                }
+                let t0 = Instant::now();
+                let path = Path::new(&row.file_path);
+                let res = FastImageClassifier::classify_path(path);
+                let exif_meta = read_exif_metadata(path);
+                let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                let (w, h) = res
+                    .features
+                    .as_ref()
+                    .map(|f| (Some(f.width as i64), Some(f.height as i64)))
+                    .unwrap_or((None, None));
+                let cam = exif_meta.camera_details();
+                let cam_opt = if cam.is_empty() { None } else { Some(cam) };
+                let idx = done_counter.fetch_add(1, Ordering::Relaxed) + 1;
+                info!(
+                    "[{idx}/{total}] {} -> {} ({:.2}) em {:.1}ms — {}",
+                    row.file_name, res.label, res.confidence, elapsed_ms, res.reason
+                );
+                Some(crate::db::ImageTypeUpdate {
+                    image_id: row.id,
+                    image_type: res.image_type,
+                    width: w,
+                    height: h,
+                    taken_at: exif_meta.taken_at,
+                    camera_model: cam_opt,
+                })
+            })
+            .collect();
 
-        update_image_type(db_path, row.id, &res.image_type)?;
-        classified_count += 1;
-        match res.image_type.as_str() {
-            "photo" => photos_found += 1,
-            "screenshot" => screenshots_found += 1,
-            "icon_or_graphic" => icons_found += 1,
-            _ => others_found += 1,
+        interrupted = interrupted_flag.load(Ordering::Relaxed);
+        let batch_updates: Vec<crate::db::ImageTypeUpdate> = results.into_iter().flatten().collect();
+        for item in &batch_updates {
+            classified_count += 1;
+            match item.image_type.as_str() {
+                "photo" => photos_found += 1,
+                "screenshot" => screenshots_found += 1,
+                "icon_or_graphic" => icons_found += 1,
+                _ => others_found += 1,
+            }
         }
-        info!(
-            "[{}/{}] {} -> {} ({:.2}) em {:.1}ms — {}",
-            i + 1,
-            total,
-            row.file_name,
-            res.label,
-            res.confidence,
-            elapsed_ms,
-            res.reason
-        );
+        update_image_types_batch(db_path, &batch_updates)?;
+    } else {
+        for (i, row) in images.iter().enumerate() {
+            if stop_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
+                info!("Classificação interrompida pelo usuário.");
+                interrupted = true;
+                break;
+            }
+            let t0 = Instant::now();
+            let res = classify_image_with_ai(Path::new(&row.file_path), "ollama", model, base_url, 45);
+            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+            update_image_type(db_path, row.id, &res.image_type)?;
+            classified_count += 1;
+            match res.image_type.as_str() {
+                "photo" => photos_found += 1,
+                "screenshot" => screenshots_found += 1,
+                "icon_or_graphic" => icons_found += 1,
+                _ => others_found += 1,
+            }
+            info!(
+                "[{}/{}] {} -> {} ({:.2}) em {:.1}ms — {}",
+                i + 1,
+                total,
+                row.file_name,
+                res.label,
+                res.confidence,
+                elapsed_ms,
+                res.reason
+            );
+        }
     }
 
     let total_secs = t_start.elapsed().as_secs_f64();

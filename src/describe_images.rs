@@ -2,15 +2,21 @@
 //! reconhecimento biométrico (SFace) e descrição opcional com modelos de visão do Ollama.
 
 use crate::db::{
-    get_known_people, get_pending_images, get_statistics, init_db, register_known_person,
-    reset_errors_to_pending, update_image_description, update_image_error, update_image_type,
-    update_person_face_crop, KnownPerson,
+    delete_face_detections_for_image, get_known_people, get_pending_images,
+    get_persisted_reference_embeddings, get_statistics, init_db, insert_face_detection,
+    register_known_person, register_known_person_with_embedding, reset_errors_to_pending,
+    update_image_description, update_image_error, update_image_metadata, update_image_type,
+    update_known_person_embedding, update_person_face_crop, KnownPerson,
 };
 use crate::face_cropper::{
     ensure_face_crop_for_person, extract_face_crops_in_memory, sanitize_person_filename,
     DEFAULT_CROPS_DIR,
 };
 use crate::face_recognition::FaceIdentityMatcher;
+use crate::image_utils::{
+    blob_to_embedding, embedding_to_blob, read_exif_metadata, read_image_dimensions_oriented,
+    UnsupportedFormatError,
+};
 use crate::prompt::prompt_line;
 use anyhow::{anyhow, bail, Context, Result};
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -19,7 +25,7 @@ use log::{debug, error, info, warn};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -439,6 +445,16 @@ pub fn process_images(
         None
     };
 
+    let mut persisted_refs: HashMap<String, Vec<[f64; 128]>> = if opts.use_face_detection {
+        get_persisted_reference_embeddings(db_path)?
+            .into_iter()
+            .map(|(k, v)| (k, v.into_iter().filter_map(|b| blob_to_embedding(&b)).collect()))
+            .filter(|(_, v): &(_, Vec<[f64; 128]>)| !v.is_empty())
+            .collect()
+    } else {
+        HashMap::new()
+    };
+
     let mut processed_count = 0usize;
     let mut error_count = 0usize;
     let start_total = Instant::now();
@@ -467,7 +483,37 @@ pub fn process_images(
         }
 
         let item_start = Instant::now();
-        let outcome: Result<(String, String, String, Vec<KnownPerson>, bool)> = (|| {
+        // Extrai metadados EXIF e dimensões orientadas quando possível
+        let exif_meta = read_exif_metadata(file_path);
+        let dims = read_image_dimensions_oriented(file_path);
+        let cam = exif_meta.camera_details();
+        let _ = update_image_metadata(
+            db_path,
+            row.id,
+            dims.map(|d| d.0 as i64),
+            dims.map(|d| d.1 as i64),
+            exif_meta.taken_at.as_deref(),
+            if cam.is_empty() { None } else { Some(cam.as_str()) },
+        );
+
+        struct PendingDetection {
+            person_label: String,
+            bbox_json: Option<String>,
+            score: Option<f64>,
+            embedding: Option<Vec<u8>>,
+            crop_path: Option<String>,
+        }
+
+        struct ImageOutcome {
+            description: String,
+            people_json: String,
+            model_used: String,
+            provisional: Vec<KnownPerson>,
+            detections: Vec<PendingDetection>,
+            has_people: bool,
+        }
+
+        let outcome: Result<ImageOutcome> = (|| {
             let face_crops = if opts.use_face_detection {
                 extract_face_crops_in_memory(file_path, None, 0.25, 400)?
             } else {
@@ -479,13 +525,14 @@ pub fn process_images(
                     "[ID {}] Nenhum rosto detectado na imagem. Dispensando avaliação com IA.",
                     row.id
                 );
-                return Ok((
-                    "Nenhum rosto detectado na imagem.".to_string(),
-                    "[]".to_string(),
-                    "face_detection_skip".to_string(),
-                    Vec::new(),
-                    false,
-                ));
+                return Ok(ImageOutcome {
+                    description: "Nenhum rosto detectado na imagem.".to_string(),
+                    people_json: "[]".to_string(),
+                    model_used: "face_detection_skip".to_string(),
+                    provisional: Vec::new(),
+                    detections: Vec::new(),
+                    has_people: false,
+                });
             }
 
             if !face_crops.is_empty() {
@@ -497,6 +544,7 @@ pub fn process_images(
                 let matcher = matcher.as_ref().expect("matcher carregado");
                 let mut identified_labels: Vec<String> = Vec::new();
                 let mut provisional_people: Vec<KnownPerson> = Vec::new();
+                let mut detections: Vec<PendingDetection> = Vec::new();
 
                 for (f_idx, crop) in face_crops.iter().enumerate() {
                     if stop_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
@@ -505,7 +553,16 @@ pub fn process_images(
                     let mut combined = known_people.clone();
                     combined.extend(provisional_people.iter().cloned());
 
-                    let match_res = matcher.match_crop(&crop.image, &combined, &identified_labels)?;
+                    let match_out = matcher.match_crop_with_refs(
+                        &crop.image,
+                        &combined,
+                        &persisted_refs,
+                        &identified_labels,
+                    )?;
+                    let match_res = match_out.match_result;
+                    let emb_blob = match_out.embedding.as_ref().map(embedding_to_blob);
+                    let bbox_json = serde_json::to_string(&crop.box_2d_norm).ok();
+
                     if match_res.status == "matched" {
                         if let Some(p_label) = match_res.person_label {
                             info!(
@@ -514,6 +571,16 @@ pub fn process_images(
                                 f_idx + 1,
                                 match_res.score.unwrap_or(0.0)
                             );
+                            if let Some(e) = match_out.embedding {
+                                persisted_refs.entry(p_label.clone()).or_default().push(e);
+                            }
+                            detections.push(PendingDetection {
+                                person_label: p_label.clone(),
+                                bbox_json,
+                                score: match_res.score,
+                                embedding: emb_blob,
+                                crop_path: None,
+                            });
                             identified_labels.push(p_label);
                             continue;
                         }
@@ -543,7 +610,18 @@ pub fn process_images(
                             None
                         }
                     };
-                    let bbox_json = serde_json::to_string(&crop.box_2d_norm).ok();
+
+                    if let Some(e) = match_out.embedding {
+                        persisted_refs.entry(p_label.clone()).or_default().push(e);
+                    }
+
+                    detections.push(PendingDetection {
+                        person_label: p_label.clone(),
+                        bbox_json: bbox_json.clone(),
+                        score: match_res.score,
+                        embedding: emb_blob.clone(),
+                        crop_path: crop_file_path.clone(),
+                    });
 
                     provisional_people.push(KnownPerson {
                         id: 0,
@@ -552,6 +630,7 @@ pub fn process_images(
                         first_seen_image_id: Some(row.id),
                         face_crop_path: crop_file_path,
                         face_bbox: bbox_json,
+                        embedding: emb_blob,
                         created_at: None,
                         first_seen_file_path: Some(row.file_path.clone()),
                         first_seen_file_name: Some(row.file_name.clone()),
@@ -596,7 +675,14 @@ pub fn process_images(
 
                 let has_people = !identified_labels.is_empty();
                 let people_json = serde_json::to_string(&identified_labels)?;
-                Ok((description, people_json, model_used, provisional_people, has_people))
+                Ok(ImageOutcome {
+                    description,
+                    people_json,
+                    model_used,
+                    provisional: provisional_people,
+                    detections,
+                    has_people,
+                })
             } else if opts.describe_ai {
                 let current_prompt = build_prompt_with_catalog(&opts.prompt, &known_people);
                 let description = query_ollama_vision(
@@ -632,6 +718,7 @@ pub fn process_images(
                             first_seen_image_id: Some(row.id),
                             face_crop_path: crop_p,
                             face_bbox: bbox_str,
+                            embedding: None,
                             created_at: None,
                             first_seen_file_path: Some(row.file_path.clone()),
                             first_seen_file_name: Some(row.file_name.clone()),
@@ -645,28 +732,44 @@ pub fn process_images(
                 }
                 let has_people = people_json != "[]";
                 known_people.extend(added_people);
-                Ok((description, people_json, opts.model.clone(), Vec::new(), has_people))
+                Ok(ImageOutcome {
+                    description,
+                    people_json,
+                    model_used: opts.model.clone(),
+                    provisional: Vec::new(),
+                    detections: Vec::new(),
+                    has_people,
+                })
             } else {
-                Ok((
-                    "Processamento concluído sem análise de IA.".to_string(),
-                    "[]".to_string(),
-                    "none".to_string(),
-                    Vec::new(),
-                    false,
-                ))
+                Ok(ImageOutcome {
+                    description: "Processamento concluído sem análise de IA.".to_string(),
+                    people_json: "[]".to_string(),
+                    model_used: "none".to_string(),
+                    provisional: Vec::new(),
+                    detections: Vec::new(),
+                    has_people: false,
+                })
             }
         })();
 
         match outcome {
-            Ok((description, people_json, model_used, provisional, has_people)) => {
+            Ok(ImageOutcome {
+                description,
+                people_json,
+                model_used,
+                provisional,
+                detections,
+                has_people,
+            }) => {
                 for prov in provisional {
-                    register_known_person(
+                    register_known_person_with_embedding(
                         db_path,
                         &prov.person_label,
                         &prov.description,
                         prov.first_seen_image_id,
                         prov.face_crop_path.as_deref(),
                         prov.face_bbox.as_deref(),
+                        prov.embedding.as_deref(),
                     )?;
                     if let Some(ref cp) = prov.face_crop_path {
                         let _ = update_person_face_crop(
@@ -676,7 +779,25 @@ pub fn process_images(
                             prov.face_bbox.as_deref(),
                         );
                     }
+                    if let Some(ref emb) = prov.embedding {
+                        let _ = update_known_person_embedding(db_path, &prov.person_label, emb);
+                    }
                     known_people.push(prov);
+                }
+
+                if !detections.is_empty() {
+                    let _ = delete_face_detections_for_image(db_path, row.id);
+                    for d in detections {
+                        let _ = insert_face_detection(
+                            db_path,
+                            row.id,
+                            Some(&d.person_label),
+                            d.bbox_json.as_deref(),
+                            d.score,
+                            d.embedding.as_deref(),
+                            d.crop_path.as_deref(),
+                        );
+                    }
                 }
 
                 update_image_description(
@@ -701,9 +822,14 @@ pub fn process_images(
                     break;
                 }
                 let msg = e.to_string();
-                update_image_error(db_path, row.id, &msg, "error")?;
-                error_count += 1;
-                error!("[ID {}] Falha ao avaliar imagem: {msg}", row.id);
+                if e.is::<UnsupportedFormatError>() {
+                    update_image_error(db_path, row.id, &msg, "skipped")?;
+                    warn!("[ID {}] Imagem pulada (formato não suportado): {msg}", row.id);
+                } else {
+                    update_image_error(db_path, row.id, &msg, "error")?;
+                    error_count += 1;
+                    error!("[ID {}] Falha ao avaliar imagem: {msg}", row.id);
+                }
             }
         }
     }

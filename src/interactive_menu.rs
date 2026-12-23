@@ -1,15 +1,22 @@
 //! Menus interativos via terminal (CLI) e explorador de imagens e pessoas.
 
-use crate::db::{get_people_summary, get_person_images, get_statistics, search_images};
+use crate::db::{
+    get_people_summary, get_person_images, get_statistics, search_images, search_images_fts,
+};
 use crate::describe_images::interactive_describe_prompt;
 use crate::duplicate_finder::{export_unique_images, run_interactive_duplicates_cli};
 use crate::face_cropper::DEFAULT_CROPS_DIR;
-use crate::face_identity_review::{run_cli_similar_people_review, DEFAULT_MIN_SIMILARITY};
+use crate::face_identity_review::{
+    cluster_similar_people, run_cli_similar_people_review, DEFAULT_MIN_SIMILARITY,
+};
 use crate::image_classifier::{export_real_photos, run_interactive_classification_cli};
 use crate::interactive_namer::run_cli_namer;
 use crate::photo_viewer::run_cli_photo_viewer;
 use crate::prompt::{open_in_system, prompt_line};
 use crate::scan_images::interactive_scan_prompt;
+use crate::web_ui::serve_web_ui;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 use anyhow::Result;
 use log::info;
 use std::path::{Path, PathBuf};
@@ -24,9 +31,15 @@ pub fn show_status(db_path: &str) -> Result<()> {
     info!(" - Total de imagens cadastradas: {}", stats.total);
     info!(" - Imagens processadas:          {}", stats.processed);
     info!(" - Imagens pendentes:            {}", stats.pending);
+    info!(" - Imagens puladas (skipped):    {}", stats.skipped);
     info!(" - Imagens com erro:             {}", stats.errors);
     info!(" - Pessoas únicas no catálogo:   {}", stats.known_people);
-    info!(" - Imagens com hash calculado:   {}", stats.hashed_images);
+    info!(" - Embeddings persistidos:       {}", stats.persisted_embeddings);
+    info!(" - Detecções faciais salvas:     {}", stats.face_detections);
+    info!(
+        " - Hashes calculados:            {} SHA-256 | {} dHash",
+        stats.hashed_images, stats.dhashed_images
+    );
     info!(" - Grupos de duplicatas:         {}", stats.duplicate_groups);
     info!(
         " - Fotos repetidas detectadas:   {}",
@@ -166,7 +179,7 @@ pub fn run_interactive_explorer(db_path: &str) -> Result<()> {
                 if term.is_empty() {
                     continue;
                 }
-                let results = search_images(db_path, None, None, Some(&term), 30)?;
+                let results = search_images_fts(db_path, &term, 30)?;
                 println!("\n[+] {} resultado(s) para '{term}':", results.len());
                 for (i, r) in results.iter().enumerate() {
                     println!(
@@ -285,10 +298,11 @@ pub fn run_interactive_cli(db_path: &str) -> Result<()> {
         println!(" [9] Explorar e Buscar Imagens / Pessoas");
         println!(" [10] Executar Pipeline Completo (Scan -> Describe -> Namer)");
         println!(" [11] Ver Estatísticas Detalhadas do Banco");
+        println!(" [12] Abrir Interface Web UI Local (127.0.0.1:7860)");
         println!(" [0] Sair");
         println!("{}", "-".repeat(65));
 
-        let Some(choice) = prompt_line("Escolha uma opção [0-11]: ") else {
+        let Some(choice) = prompt_line("Escolha uma opção [0-12]: ") else {
             println!("\nEncerrando ImageSorter. Até logo!");
             break;
         };
@@ -308,9 +322,13 @@ pub fn run_interactive_cli(db_path: &str) -> Result<()> {
                 println!("\nEscolha o modo para gerenciamento de pessoas:");
                 println!(" [1] Nomeação e Unificação Interativa (CLI)");
                 println!(" [2] Revisão Facial Biométrica de Pessoas Semelhantes (Sugestões de Merge)");
-                let sub = prompt_line("Opção [1/2, Padrão: 1]: ").unwrap_or_default();
+                println!(" [3] Agrupamento Automático Seguro (Clustering)");
+                let sub = prompt_line("Opção [1/2/3, Padrão: 1]: ").unwrap_or_default();
                 if sub == "2" {
                     run_cli_similar_people_review(db_path, DEFAULT_MIN_SIMILARITY)?;
+                } else if sub == "3" {
+                    let clusters = cluster_similar_people(db_path, 0.55, true)?;
+                    println!("[OK] {} cluster(s) unificado(s).", clusters.len());
                 } else {
                     run_cli_namer(db_path, DEFAULT_CROPS_DIR)?;
                 }
@@ -319,7 +337,7 @@ pub fn run_interactive_cli(db_path: &str) -> Result<()> {
                 run_cli_photo_viewer(db_path, None, None)?;
             }
             "5" => {
-                run_interactive_duplicates_cli(db_path)?;
+                run_interactive_duplicates_cli(db_path, None)?;
             }
             "6" => {
                 println!("\nIniciando exportação de imagens únicas...");
@@ -346,7 +364,11 @@ pub fn run_interactive_cli(db_path: &str) -> Result<()> {
             "11" => {
                 show_status(db_path)?;
             }
-            _ => println!("Opção inválida. Por favor, escolha um número de 0 a 11."),
+            "12" => {
+                let stop = Arc::new(AtomicBool::new(false));
+                serve_web_ui(db_path, "127.0.0.1", 7860, true, stop)?;
+            }
+            _ => println!("Opção inválida. Por favor, escolha um número de 0 a 12."),
         }
     }
     Ok(())

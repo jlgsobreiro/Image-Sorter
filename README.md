@@ -1,88 +1,88 @@
 # ImageSorter (Rust)
 
-Sistema local em **Rust** para indexação, detecção e reconhecimento facial biométrico (ONNX Runtime com **YuNet** e **SFace**, sem depender de OpenCV C++), classificação de tipos de imagem, deduplicação (SHA-256 / dHash), descrição visual opcional via **Ollama** e exportação organizada usando **SQLite** embutido.
-
-> **Nota sobre GUI:** esta etapa cobre o núcleo completo, CLI direta e todos os menus interativos de terminal. A interface gráfica nativa em Rust está planejada para uma segunda etapa (`--gui` atualmente inicia o menu CLI).
+Sistema local em **Rust** para indexação, detecção e reconhecimento facial biométrico (ONNX Runtime com **YuNet** e **SFace**, sem depender de OpenCV C++), classificação paralela de tipos de imagem, deduplicação exata (**SHA-256**) e quase-idêntica (**dHash / Hamming**), organização reversível (`organize`/`undo`), busca **FTS5**, descrição visual opcional via **Ollama** e **Web UI local embutida**.
 
 ---
 
 ## 📋 Pré-requisitos
 
 - **Rust 1.80+** (testado com `rustc 1.100.0` / `cargo 1.100.0`).
-- **SQLite** já vem embutido via `rusqlite` (`bundled`).
-- **ONNX Runtime** é baixado automaticamente pelo `ort-sys` na compilação (CPU, usando os modelos já presentes em `models/`).
+- **SQLite (com FTS5 e WAL)** já vem embutido via `rusqlite` (`bundled`).
+- **ONNX Runtime** é baixado automaticamente pelo `ort-sys` usando **`tls-rustls`** (não requer OpenSSL do sistema no Linux/macOS).
 - **[Ollama](https://ollama.com/)** *(opcional)* — apenas para descrições textuais de cena e classificação via VLM (`--engine ollama`).
+- **Releases pré-compiladas:** o workflow `.github/workflows/release.yml` gera pacotes para Linux (`x86_64`), macOS (`arm64`) e Windows (`x86_64`) em tags `v*`.
 
 ---
 
-## ⚡ Setup Inicial Automático (`install.sh`)
+## ⚡ Setup Inicial Automático
 
-Para **Linux**, **macOS** e **Windows** (via Git Bash, MSYS2 ou WSL):
-
+### Linux, macOS e Windows (Git Bash / MSYS2 / WSL)
 ```bash
 chmod +x install.sh   # Linux / macOS
 ./install.sh          # Verifica/instala deps + Rust, valida modelos ONNX, compila e testa
 ```
 
-Opções úteis:
-- `./install.sh --yes` — modo não-interativo (instala dependências ausentes sem perguntar).
-- `./install.sh --check-only` — apenas verifica o ambiente e os hashes SHA-256 dos modelos.
-- `./install.sh --skip-tests` / `--skip-build` / `--debug` / `--skip-ollama`.
+Opções úteis: `--yes`, `--check-only`, `--skip-tests`, `--skip-build`, `--debug`, `--skip-ollama`.
+
+### Windows (PowerShell nativo)
+```powershell
+powershell -ExecutionPolicy Bypass -File .\install.ps1
+# ou com -Yes / -CheckOnly / -SkipTests / -DebugBuild
+```
 
 ---
 
-## 🚀 Compilação e Execução
+## 🚀 Principais Comandos
 
 ```bash
-# Compilar em modo release
-cargo build --release
-
-# Rodar menu interativo principal (CLI)
-cargo run --release
+# Interface gráfica Web UI local embutida (Dashboard, Fotos/Viewer com rotação & crop manual,
+# Pessoas/Revisão/Clustering, Duplicatas exatas/quase-idênticas, Organizar e Verificar)
+cargo run --release -- serve --port 7860
 # ou
-./target/release/imagesorter -i
-```
+cargo run --release -- --gui
 
-### Exemplos de subcomandos
+# Menu interativo no terminal (CLI)
+cargo run --release
 
-```bash
-# Ver estatísticas do banco SQLite
+# Varredura recursiva e status
+cargo run -- --db images.db scan ./fotos
 cargo run -- --db images.db status
 
-# Escanear pasta ou disco recursivamente
-cargo run -- scan ./fotos --db images.db --ext jpg png webp --batch-size 1000
-
-# Processar apenas com biometria facial local (YuNet + SFace, sem Ollama)
+# Processamento facial local (YuNet + SFace, aplica orientação EXIF, persiste embeddings 128-D e face_detections)
 cargo run -- describe --no-ai --db images.db
 
-# Processar com biometria local + descrição de cena via Ollama
+# Processamento completo com descrição de cena via Ollama
 cargo run -- describe --model llama3.2-vision --limit 50
 
-# Retentar imagens com erro anterior
-cargo run -- describe --retry-errors
-
-# Pipeline completo (scan -> describe)
-cargo run -- pipeline ./fotos --no-ai
-
-# Classificar imagens (padrão: motor local rápido 'fast_local')
+# Classificação local paralela (rayon) + gravação de metadados EXIF (resolução, data, câmera)
 cargo run -- classify
-cargo run -- classify --engine ollama --model llava --force
 
-# Gerenciar duplicatas e recalcular hashes (sha256 ou dhash)
-cargo run -- duplicates --rehash --method dhash
+# Duplicatas exatas (SHA-256) e quase-idênticas (distância de Hamming no dHash) com recomendação de cópia
+cargo run -- duplicates --rehash
+cargo run -- duplicates --near --max-distance 5
 
-# Exportar apenas imagens únicas ou apenas fotos reais
-cargo run -- export-unique ./unicas --no-explorer
-cargo run -- export-photos ./fotos_reais --no-explorer
+# Agrupamento automático seguro de pessoas semelhantes (respeitando co-ocorrência)
+cargo run -- cluster-people --threshold 0.55            # simulação
+cargo run -- cluster-people --threshold 0.55 --apply    # aplica merges
 
-# Nomear/unificar pessoas, revisar pares semelhantes por similaridade facial e explorar o acervo
+# Busca textual rápida (SQLite FTS5)
+cargo run -- search-text "Florianópolis"
+
+# Organização por regra (date | person | type | flat) com dry-run, hardlink/symlink/copy/move e undo
+cargo run -- organize ./organizado --by date --mode hardlink --dry-run
+cargo run -- organize ./organizado --by person --mode copy
+cargo run -- undo ./organizado/imagesorter_manifest_YYYYMMDD_HHMMSS.json
+
+# Verificação de caminhos quebrados, reconciliação por SHA-256 e limpeza opcional
+cargo run -- verify --reconcile-dir ./fotos_movidas --prune
+
+# Demais comandos herdados
 cargo run -- name-people
 cargo run -- review-people --threshold 0.35
 cargo run -- view --person "Carlos"
+cargo run -- export-unique ./unicas --no-explorer
+cargo run -- export-photos ./fotos_reais --no-explorer
 cargo run -- explore
-
-# Logs detalhados e arquivo de log
-cargo run -- --debug --log-file execucao.log scan ./fotos
 ```
 
 ---
@@ -91,34 +91,31 @@ cargo run -- --debug --log-file execucao.log scan ./fotos
 
 | Módulo | Responsabilidade |
 | --- | --- |
-| [main.rs](src/main.rs) | CLI unificada (`clap`) com todos os subcomandos, aliases e flags |
-| [db.rs](src/db.rs) | Esquema SQLite compatível com `images.db` legado, migrações e consultas |
+| [main.rs](src/main.rs) | CLI (`clap`), handler de `Ctrl+C` gracioso e roteamento para Web UI / CLI |
+| [web_ui.rs](src/web_ui.rs) | Servidor HTTP local (`tiny_http`) com SPA HTML/CSS/JS offline embutida |
+| [db.rs](src/db.rs) | SQLite em modo WAL, migrações, `known_people.embedding`, `face_detections` e índice **FTS5** |
+| [image_utils.rs](src/image_utils.rs) | Orientação EXIF, metadados de câmera/data, extração de preview JPEG de RAW/HEIC e codec BLOB 128-D |
 | [scan_images.rs](src/scan_images.rs) | Varredura recursiva em lotes e prompt interativo |
-| [duplicate_finder.rs](src/duplicate_finder.rs) | Hash SHA-256 e perceptual dHash, agrupamento, exportação de únicas e revisão CLI |
-| [image_classifier.rs](src/image_classifier.rs) | Classificador rápido local (EXIF, canal alfa, blocos 8×8 planos, Sobel, Laplaciano, quantização 12-bit, tiras de texto + softmax), suporte Ollama e exportação de fotos reais |
-| [face_cropper.rs](src/face_cropper.rs) | Detector facial **YuNet** via `ort` ONNX Runtime (com validação SHA-256, tiles sobrepostos em imagens grandes e NMS), recortes em memória/disco e parser de bounding boxes |
-| [face_recognition.rs](src/face_recognition.rs) | Alinhamento facial 5-pontos (Umeyama 2D fechado 112×112), embeddings **SFace** 128-D L2-normalizados, cache por assinatura de arquivo e matching conservador |
-| [face_identity_review.rs](src/face_identity_review.rs) | Sugestão de pares semelhantes com detecção de co-ocorrência e revisão CLI |
-| [describe_images.rs](src/describe_images.rs) | Pipeline completo (YuNet + SFace + Ollama opcional), prompts de catálogo e parsers tolerantes |
-| [photo_viewer.rs](src/photo_viewer.rs) | Visualizador CLI, rotação em disco (com orientação EXIF) e recorte manual |
-| [interactive_namer.rs](src/interactive_namer.rs) | Nomeação e unificação interativa de pessoas (CLI) |
-| [interactive_menu.rs](src/interactive_menu.rs) | Menu principal, explorador/busca, `status` e pipeline guiado |
-| [logging.rs](src/logging.rs) / [prompt.rs](src/prompt.rs) | Logger timestamped (stdout + arquivo) e utilitários de terminal/SO |
+| [duplicate_finder.rs](src/duplicate_finder.rs) | Hashes SHA-256/dHash paralelos (`rayon`), distância de Hamming (Union-Find) e recomendação automática |
+| [image_classifier.rs](src/image_classifier.rs) | Classificador rápido paralelo (`rayon`), Ollama VLM e exportação de fotos reais |
+| [face_cropper.rs](src/face_cropper.rs) | Detector facial **YuNet** via `ort` (SHA-256 validado, *tiles* sobrepostos, NMS e orientação EXIF) |
+| [face_recognition.rs](src/face_recognition.rs) | Alinhamento 5-pontos Umeyama 112×112, **SFace** 128-D e matching com múltiplas referências persistidas |
+| [face_identity_review.rs](src/face_identity_review.rs) | Pares semelhantes, co-ocorrência e clustering automático seguro |
+| [describe_images.rs](src/describe_images.rs) | Pipeline YuNet + SFace + Ollama opcional, persistência de embeddings/detecções e status `skipped` |
+| [organizer.rs](src/organizer.rs) | Organização por `date`/`person`/`type`/`flat` (`copy`/`move`/`hardlink`/`symlink`), `--dry-run` e `undo` |
+| [verify.rs](src/verify.rs) | Detecção de caminhos ausentes, reconciliação de movidos via SHA-256 e `--prune` |
+| [photo_viewer.rs](src/photo_viewer.rs) | Visualizador CLI, rotação em disco (EXIF) e recorte manual |
+| [interactive_namer.rs](src/interactive_namer.rs) / [interactive_menu.rs](src/interactive_menu.rs) | Nomeação/unificação CLI, menu principal e explorador com FTS5 |
 
-Os modelos `.onnx` e licenças permanecem em `models/` (`face_detection_yunet_2023mar.onnx` e `face_recognition_sface_2021dec.onnx`), validados por SHA-256 em tempo de execução.
-
----
-
-## 🗄️ Compatibilidade do Banco SQLite
-
-O esquema é compatível com o `images.db` gerado pela versão Python anterior, incluindo tabelas `images` e `known_people`, índices e migrações automáticas (`ALTER TABLE`) para bancos antigos.
+> **Nota sobre busca semântica CLIP/SigLIP e HEIC/RAW:** arquivos RAW/HEIC usam preview JPEG embutido quando disponível (ou são marcados como `skipped` sem poluir `error`). A busca semântica por embeddings de texto/imagem (CLIP/SigLIP) não vem empacotada por padrão para não adicionar centenas de MB de pesos ONNX sem solicitação.
 
 ---
 
-## 🧪 Testes
+## 🧪 Testes e CI
 
-A suíte cobre migração de banco, varredura, deduplicação SHA-256/dHash, classificador local e Ollama (servidor HTTP mock), rotação/recorte manual e **inferência real** com YuNet e SFace em `test_data/astronaut.png`:
-
-```bash
-cargo test
-```
+- Suíte local cobrindo migrações SQLite, FTS5, varredura, duplicatas SHA-256 e dHash/Hamming, classificador paralelo, RAW preview + `skipped`, `organize`/`undo`, `verify`/`reconcile`/`prune`, mock HTTP do Ollama, embeddings persistidos, clustering seguro e inferência real YuNet/SFace em `test_data/astronaut.png`:
+  ```bash
+  cargo test
+  cargo clippy --all-targets -- -D warnings
+  ```
+- CI multiplataforma em `.github/workflows/ci.yml` (Ubuntu, macOS e Windows).
