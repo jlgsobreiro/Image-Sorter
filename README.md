@@ -15,6 +15,22 @@ Sistema local em **Rust** para indexação, detecção e reconhecimento facial b
 
 ---
 
+## ⚡ Setup Inicial Automático (`install.sh`)
+
+Para **Linux**, **macOS** e **Windows** (via Git Bash, MSYS2 ou WSL):
+
+```bash
+chmod +x install.sh   # Linux / macOS
+./install.sh          # Verifica/instala deps + Rust, valida modelos ONNX, compila e testa
+```
+
+Opções úteis:
+- `./install.sh --yes` — modo não-interativo (instala dependências ausentes sem perguntar).
+- `./install.sh --check-only` — apenas verifica o ambiente e os hashes SHA-256 dos modelos.
+- `./install.sh --skip-tests` / `--skip-build` / `--debug` / `--skip-ollama`.
+
+---
+
 ## 🚀 Compilação e Execução
 
 ```bash
